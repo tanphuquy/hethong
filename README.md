@@ -1,3 +1,9 @@
+# hethong
+Hệ thống quản trị Tân Phú Quý, xây dựng trên nền Javis OS (mã nguồn mở, giấy phép MIT,
+nguồn gốc: https://github.com/blogminhquy/javis-os, phiên bản 0.712.3).
+
+---
+
 <div align="center">
 
 <a href="https://javisos.com"><img src="docs/assets/social-preview.png" width="100%" alt="Javis OS: Your AI Workforce. Never miss the best AI. Open source, self-hosted, javisos.com"></a>
