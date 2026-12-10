@@ -62,6 +62,12 @@ check("the version card still gets everything else", "current" in j and j.get("m
 check("the official image: nothing to move", "image_move" not in version("docker", "git.javisos.com/javis-os"))
 check("a self-built image: not this notice (it has its own)", "image_move" not in version("docker", None))
 check("outside Docker: never", "image_move" not in version("native", "ghcr.io/blogminhquy/javis-os"))
+os.environ["JAVIS_OWN_IMAGE"] = "ghcr.io/tanphuquy/hethong"
+check("a fork's own ghcr.io image (JAVIS_OWN_IMAGE): never moved to upstream's",
+      "image_move" not in version("docker", "ghcr.io/tanphuquy/hethong"))
+check("JAVIS_OWN_IMAGE names another image: the old ghcr.io copy still gets the move",
+      "image_move" in version("docker", "ghcr.io/blogminhquy/javis-os"))
+os.environ.pop("JAVIS_OWN_IMAGE", None)
 check("the official name is the one the update check asks", deploy_info.OFFICIAL_IMAGE == "git.javisos.com/javis-os")
 check("the server reads the old name from the image instead of naming it (test_image_tools keeps server/ free of it)",
       "ghcr.io/blogminhquy" not in (ROOT / "server/deploy_info.py").read_text(encoding="utf-8"))

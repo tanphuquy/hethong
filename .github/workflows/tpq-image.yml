@@ -1,0 +1,22 @@
+# Build image Docker từ code của repo này và đẩy lên GHCR: ghcr.io/tanphuquy/hethong.
+# Dùng cho VPS chạy Docker (Hostinger Docker Manager): docker-compose.hostinger.tpq.yml kéo image này.
+# Việc build nằm trong docker-publish.yml (giữ nguyên như dự án gốc); file này chỉ gọi nó mỗi khi main có commit mới.
+name: TPQ image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: tpq-image
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      ref: ${{ github.sha }}
