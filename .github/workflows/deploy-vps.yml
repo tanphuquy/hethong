@@ -1,0 +1,243 @@
+# ============================================================================
+# Deploy VPS - đưa code của repo này lên VPS của TPQ qua SSH.
+#
+# Chạy khi: có commit mới trên `main`, hoặc bấm tay ở tab Actions (chọn nhánh/commit, chế độ).
+# Cách làm: (1) kiểm tra nhanh trên máy GitHub: cài thư viện, biên dịch, bật thử server, gọi /health;
+#           (2) SSH vào VPS, lấy đúng commit đó từ GitHub, cài thư viện, khởi động lại Javis;
+#           (3) gọi /health trên VPS; hỏng thì tự quay về commit trước và khởi động lại.
+#
+# Cài đặt một lần: xem docs/deploy-vps.md (secret VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS,
+# biến VPS_APP_DIR) trong environment `production`.
+# ============================================================================
+name: Deploy VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Nhánh, tag hoặc commit cần deploy"
+        required: false
+        default: main
+      mode:
+        description: "Chế độ trên VPS: auto (tự nhận), native (systemd) hoặc docker (build từ mã nguồn)"
+        required: false
+        default: auto
+        type: choice
+        options: [auto, native, docker]
+
+# Mỗi lúc chỉ một lượt deploy; lượt mới chờ lượt cũ xong chứ không cắt ngang giữa chừng.
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Kiểm tra nhanh trước khi deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Cài thư viện
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Biên dịch server và plugin
+        run: python -m compileall -q server system/plugins
+
+      - name: Bật thử server và gọi /health
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          state="$(mktemp -d)"
+          cd server
+          JAVIS_STATE_DIR="$state" python -m uvicorn main:app --host 127.0.0.1 --port 7777 > "$state/javis.log" 2>&1 &
+          pid=$!
+          for i in $(seq 1 60); do
+            if curl -fs -o /dev/null http://127.0.0.1:7777/health; then
+              echo "Server lên sau ${i} lần thử."; kill "$pid"; exit 0
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          echo "::error::Server không trả lời /health"; tail -n 80 "$state/javis.log"; kill "$pid" 2>/dev/null || true; exit 1
+
+      - name: Ghi lại commit sẽ deploy
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+
+  deploy:
+    name: Deploy lên VPS
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Secret và biến nằm trong environment này. Muốn duyệt tay trước mỗi lượt deploy: bật
+    # "Required reviewers" cho environment `production` trong Settings, Environments.
+    environment: production
+    steps:
+      - name: Kiểm tra cấu hình
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_APP_DIR: ${{ vars.VPS_APP_DIR }}
+        run: |
+          thieu=""
+          for k in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS VPS_APP_DIR; do
+            [ -n "${!k}" ] || thieu="$thieu $k"
+          done
+          if [ -n "$thieu" ]; then
+            echo "::error::Thiếu cấu hình trong environment production:$thieu (xem docs/deploy-vps.md)"
+            exit 1
+          fi
+
+      - name: Chuẩn bị khóa SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Khóa máy chủ cố định trong secret: không tin khóa lạ (chặn giả mạo VPS).
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy qua SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_APP_DIR: ${{ vars.VPS_APP_DIR }}
+          DEPLOY_MODE: ${{ inputs.mode || vars.DEPLOY_MODE || 'auto' }}
+          DOCKER_COMPOSE_ARGS: ${{ vars.DOCKER_COMPOSE_ARGS || '-f docker-compose.build.yml' }}
+          DEPLOY_SHA: ${{ needs.smoke.outputs.sha }}
+          # Token tạm của lượt chạy này, chỉ đọc repo, hết hạn khi job xong. VPS dùng nó để git fetch
+          # repo riêng tư mà không phải cài deploy key.
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Script đi qua stdin của SSH (không nằm trên dòng lệnh) nên token không hiện trong `ps` trên VPS.
+          {
+            printf 'APP_DIR=%q\n' "$VPS_APP_DIR"
+            printf 'DEPLOY_MODE=%q\n' "$DEPLOY_MODE"
+            printf 'DOCKER_COMPOSE_ARGS=%q\n' "$DOCKER_COMPOSE_ARGS"
+            printf 'DEPLOY_SHA=%q\n' "$DEPLOY_SHA"
+            printf 'REPO=%q\n' "$REPO"
+            printf 'AUTH_B64=%q\n' "$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            cat <<'REMOTE'
+          set -euo pipefail
+          loi() { echo "::error::$*"; exit 1; }
+
+          [ -d "$APP_DIR/.git" ] || loi "Không thấy repo git ở $APP_DIR trên VPS. Cài Javis lần đầu theo docs/deploy-vps.md."
+          cd "$APP_DIR"
+
+          SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
+
+          # Như update.sh: cài bằng root thì thư mục thuộc một tài khoản riêng; git và pip chạy bằng tài khoản đó.
+          AS_OWNER=""
+          if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+            OWNER="$(stat -c %U .)"
+            if [ "$OWNER" != "root" ]; then
+              OWNER_HOME="$(getent passwd "$OWNER" | cut -d: -f6)"
+              AS_OWNER="runuser -u $OWNER -- env HOME=$OWNER_HOME"
+            fi
+          fi
+
+          NAME="javis"; PORT="7777"
+          if [ -f .env ]; then
+            v="$(sed -n 's/^[[:space:]]*JAVIS_NAME[[:space:]]*=[[:space:]]*//p' .env | tail -1)"; [ -n "$v" ] && NAME="$v"
+            v="$(sed -n 's/^[[:space:]]*JAVIS_PORT[[:space:]]*=[[:space:]]*//p' .env | tail -1)"; [ -n "$v" ] && PORT="$v"
+          fi
+
+          MODE="$DEPLOY_MODE"
+          if [ "$MODE" = "auto" ]; then
+            if command -v docker >/dev/null 2>&1 && $SUDO docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME"; then
+              MODE=docker
+            else
+              MODE=native
+            fi
+          fi
+          echo "==> Thư mục: $APP_DIR | bản: $NAME | chế độ: $MODE | commit: $DEPLOY_SHA"
+
+          # Không ghi đè file mã đang bị sửa tay trên VPS: báo lỗi để người kiểm tra.
+          if [ -n "$($AS_OWNER git status --porcelain --untracked-files=no)" ]; then
+            $AS_OWNER git status --short --untracked-files=no
+            loi "VPS có file mã bị sửa tay (danh sách trên). Commit lên GitHub hoặc hoàn tác rồi deploy lại."
+          fi
+
+          PREV="$($AS_OWNER git rev-parse HEAD)"
+          echo "==> Đang ở $PREV"
+
+          echo "==> Lấy commit $DEPLOY_SHA từ GitHub..."
+          $AS_OWNER env GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_B64" \
+            git fetch --no-tags "https://github.com/$REPO.git" "$DEPLOY_SHA"
+
+          # Kiểm tra trước khi đụng vào mã đang chạy.
+          if [ "$MODE" = "native" ]; then
+            [ -x .venv/bin/pip ] || loi "Không thấy .venv trong $APP_DIR (cài native bằng install.sh trước)."
+            systemctl list-unit-files 2>/dev/null | grep -q "^$NAME\.service" \
+              || loi "Không thấy dịch vụ systemd $NAME.service trên VPS."
+          fi
+
+          # Trong `if` bash bỏ qua set -e, nên mỗi bước tự `|| return 1` để lỗi nào cũng dẫn tới quay về.
+          trien_khai() {
+            local sha="$1"
+            $AS_OWNER git reset -q --hard "$sha" || return 1
+            if [ "$MODE" = "docker" ]; then
+              $SUDO docker compose $DOCKER_COMPOSE_ARGS up -d --build || return 1
+            else
+              $AS_OWNER ./.venv/bin/pip install -q -r requirements.txt || return 1
+              $SUDO systemctl restart "$NAME" || return 1
+            fi
+          }
+
+          song() {
+            for _ in $(seq 1 45); do
+              curl -fs -o /dev/null "http://127.0.0.1:$PORT/health" && return 0
+              sleep 2
+            done
+            return 1
+          }
+
+          if trien_khai "$DEPLOY_SHA" && song; then
+            # Lưu commit trước đó để quay về tay khi cần: git reset --hard refs/deploy/previous
+            $AS_OWNER git update-ref refs/deploy/previous "$PREV"
+            echo "==> Deploy xong: $DEPLOY_SHA đang chạy, /health trả lời ở cổng $PORT."
+            exit 0
+          fi
+
+          echo "::error::Bản mới lỗi khi cài hoặc không trả lời /health sau 90 giây. Quay về $PREV..."
+          if [ "$MODE" = "docker" ]; then $SUDO docker compose $DOCKER_COMPOSE_ARGS logs --tail 80 || true
+          else $SUDO journalctl -u "$NAME" -n 80 --no-pager || true; fi
+          trien_khai "$PREV"
+          if song; then echo "::error::Đã quay về $PREV và bản cũ chạy lại bình thường."
+          else echo "::error::Quay về $PREV nhưng /health vẫn không trả lời. Cần vào VPS kiểm tra ngay."; fi
+          exit 1
+          REMOTE
+          } | ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" \
+                -o StrictHostKeyChecking=yes \
+                -o ConnectTimeout=20 -o ServerAliveInterval=30 \
+                "$VPS_USER@$VPS_HOST" 'bash -s'
+
+      - name: Dọn khóa SSH
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

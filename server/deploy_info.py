@@ -40,7 +40,12 @@ def pulls_from_github() -> bool:
     is kept up to date, but it lives on GitHub: when GitHub locked the account in late 2026 those installs could not
     update for days. The copy is stamped with its own JAVIS_IMAGE_SOURCE (publish-image.yml), read here rather than
     named, so the version card can show the one-time move to OFFICIAL_IMAGE."""
-    return deploy_mode() == "docker" and image_source().startswith("ghcr.io/")
+    src = image_source()
+    # A fork that publishes its own build there (compose sets JAVIS_OWN_IMAGE to that name, e.g. TPQ's
+    # docker-compose.hostinger.tpq.yml) is not that copy: moving it to OFFICIAL_IMAGE would swap its code for upstream's.
+    if src and src == os.getenv("JAVIS_OWN_IMAGE", "").strip():
+        return False
+    return deploy_mode() == "docker" and src.startswith("ghcr.io/")
 
 
 def docker_gateway() -> str:
